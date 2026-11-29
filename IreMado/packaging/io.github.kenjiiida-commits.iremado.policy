@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>IreMado</vendor>
+  <vendor_url>https://github.com/kenjiiida-commits/IreMado</vendor_url>
+  <icon_name>iremado</icon_name>
+  <action id="io.github.kenjiiida-commits.iremado.helper">
+    <description>Install or remove a software package</description>
+    <description xml:lang="ja">ソフトのインストール・アンインストール</description>
+    <message>IreMado needs your password to install or remove software.</message>
+    <message xml:lang="ja">ソフトを入れたり消したりするには、パスワードが必要です。</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/iremado/iremado-helper</annotate>
+  </action>
+</policyconfig>

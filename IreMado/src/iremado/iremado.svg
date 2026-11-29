@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5b8fff"/><stop offset="1" stop-color="#2f62d8"/>
+    </linearGradient>
+    <linearGradient id="box" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffd27a"/><stop offset="1" stop-color="#f0a83a"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="url(#bg)"/>
+  <!-- 窓わく -->
+  <rect x="18" y="18" width="92" height="92" rx="14" fill="none" stroke="#ffffff" stroke-opacity="0.35" stroke-width="4"/>
+  <!-- 箱 -->
+  <path d="M30 66 L64 52 L98 66 L98 98 L64 112 L30 98 Z" fill="url(#box)"/>
+  <path d="M30 66 L64 80 L98 66" fill="none" stroke="#c97f1a" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M64 80 L64 112" stroke="#c97f1a" stroke-width="3"/>
+  <!-- 下向き矢印（入れる） -->
+  <path d="M64 16 L64 54" stroke="#ffffff" stroke-width="11" stroke-linecap="round"/>
+  <path d="M46 40 L64 58 L82 40" fill="none" stroke="#ffffff" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

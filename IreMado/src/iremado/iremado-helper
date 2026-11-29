@@ -1,0 +1,169 @@
+#!/usr/bin/python3 -I
+# いれ窓 (IreMado) - 管理者権限で動く小さな手伝いプログラム
+# Copyright (c) 2026 飯田顕治
+# MIT License
+#
+# pkexec から呼ばれます。できることは次の3つだけに絞っています。
+#   install  <DEBファイル> <パッケージ名> <SHA-256> [--reinstall] [--allow-downgrade]
+#   remove   <パッケージ名>
+#   repair   （途中で止まったインストールを直す）
+#
+# 終了コード:
+#   0 成功 / 1 aptの失敗 / 2 使い方のまちがい / 3 ファイルが確認時と違う
+#   4 守られている部品なので削除しない
+
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+PKG_RE = re.compile(r"^[a-z0-9][a-z0-9+.\-]+$")
+SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+MAX_SIZE = 4 * 1024 ** 3
+PROTECTED = {"apt", "dpkg", "libc6", "libc-bin", "systemd", "systemd-sysv", "sudo",
+             "base-files", "bash", "coreutils", "login", "passwd", "util-linux",
+             "init", "polkitd", "pkexec", "ubuntu-desktop", "ubuntu-desktop-minimal",
+             "ubuntu-minimal", "gnome-shell", "gdm3", "network-manager"}
+
+ENV = {
+    "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+    "LC_ALL": "C.UTF-8",
+    "LANG": "C.UTF-8",
+    "DEBIAN_FRONTEND": "noninteractive",
+}
+
+APT_OPTS = [
+    "-y", "-q",
+    "-o", "APT::Status-Fd=1",
+    "-o", "Dpkg::Progress-Fancy=0",
+    "-o", "DPkg::Lock::Timeout=120",
+    "-o", "Dpkg::Options::=--force-confdef",
+    "-o", "Dpkg::Options::=--force-confold",
+]
+
+
+def say(msg):
+    print(msg, flush=True)
+
+
+def run_apt(args):
+    """apt-get を動かし、出力をそのまま流す。(終了コード, 出力全体) を返す"""
+    proc = subprocess.Popen(["/usr/bin/apt-get"] + args, env=ENV,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, errors="replace")
+    lines = []
+    for line in proc.stdout:
+        lines.append(line)
+        sys.stdout.write(line)
+        sys.stdout.flush()
+    proc.wait()
+    return proc.returncode, "".join(lines)
+
+
+def sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def need_update(output):
+    keys = ("Unable to locate", "Unable to fetch", "404  Not Found",
+            "Unmet dependencies", "has no installation candidate")
+    return any(k in output for k in keys)
+
+
+def do_install(argv):
+    if len(argv) < 3:
+        return 2
+    src, pkg, sha = argv[0], argv[1], argv[2]
+    flags = set(argv[3:])
+    if not PKG_RE.match(pkg) or not SHA_RE.match(sha) or \
+            not flags <= {"--reinstall", "--allow-downgrade"}:
+        say("IREMADO-ERROR: bad-arguments")
+        return 2
+    src = os.path.realpath(src)
+    if not src.endswith(".deb") or not os.path.isfile(src) or \
+            os.path.getsize(src) > MAX_SIZE:
+        say("IREMADO-ERROR: bad-file")
+        return 2
+
+    # 確認したファイルと同じものかを、root だけが触れる場所にコピーしてから調べる
+    workdir = tempfile.mkdtemp(prefix="iremado-", dir="/var/tmp")
+    try:
+        os.chmod(workdir, 0o755)
+        dest = os.path.join(workdir, pkg + ".deb")
+        shutil.copyfile(src, dest)
+        os.chmod(dest, 0o644)
+        if sha256_of(dest) != sha:
+            say("IREMADO-ERROR: checksum-mismatch")
+            return 3
+        r = subprocess.run(["/usr/bin/dpkg-deb", "-f", dest, "Package"],
+                           env=ENV, capture_output=True, text=True)
+        if r.returncode != 0 or r.stdout.strip() != pkg:
+            say("IREMADO-ERROR: package-mismatch")
+            return 3
+
+        args = APT_OPTS + ["install"]
+        if "--reinstall" in flags:
+            args.append("--reinstall")
+        if "--allow-downgrade" in flags:
+            args.append("--allow-downgrades")
+        args.append(dest)
+
+        say("IREMADO-STAGE: install")
+        code, out = run_apt(args)
+        if code != 0 and need_update(out):
+            # 部品の一覧が古いことがあるので、新しくしてからもう一度
+            say("IREMADO-STAGE: update")
+            run_apt(["-q", "-o", "APT::Status-Fd=1", "update"])
+            say("IREMADO-STAGE: install")
+            code, out = run_apt(args)
+        return 0 if code == 0 else 1
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def do_remove(argv):
+    if len(argv) != 1 or not PKG_RE.match(argv[0]):
+        say("IREMADO-ERROR: bad-arguments")
+        return 2
+    pkg = argv[0]
+    if pkg in PROTECTED or pkg.startswith(("linux-image", "linux-generic")):
+        say("IREMADO-ERROR: protected")
+        return 4
+    say("IREMADO-STAGE: remove")
+    code, _ = run_apt(APT_OPTS + ["remove", pkg])
+    return 0 if code == 0 else 1
+
+
+def do_repair(argv):
+    say("IREMADO-STAGE: repair")
+    r = subprocess.run(["/usr/bin/dpkg", "--configure", "-a"], env=ENV)
+    code, _ = run_apt(APT_OPTS + ["-f", "install"])
+    return 0 if (code == 0 and r.returncode == 0) else 1
+
+
+def main():
+    if os.geteuid() != 0:
+        say("IREMADO-ERROR: not-root")
+        return 2
+    if len(sys.argv) < 2:
+        return 2
+    action, rest = sys.argv[1], sys.argv[2:]
+    if action == "install":
+        return do_install(rest)
+    if action == "remove":
+        return do_remove(rest)
+    if action == "repair":
+        return do_repair(rest)
+    say("IREMADO-ERROR: bad-arguments")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

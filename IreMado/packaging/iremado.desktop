@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=IreMado
+Name[ja]=いれ窓
+GenericName=Package Installer
+GenericName[ja]=DEBファイルのインストーラー
+Comment=Install DEB packages easily
+Comment[ja]=DEBファイルをかんたんに入れる
+Exec=iremado %f
+Icon=iremado
+Terminal=false
+Categories=System;PackageManager;Settings;
+MimeType=application/vnd.debian.binary-package;application/x-deb;
+Keywords=deb;install;package;installer;インストール;
+StartupWMClass=iremado
