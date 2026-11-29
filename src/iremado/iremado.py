@@ -24,7 +24,7 @@ import debinfo  # noqa: E402
 from debinfo import OK, INFO, WARN, DANGER, BLOCK  # noqa: E402
 
 APP_NAME = "いれ窓"
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.1.1"
 DESKTOP_ID = "iremado.desktop"
 DEB_MIME = "application/vnd.debian.binary-package"
 HELPER = "/usr/lib/iremado/iremado-helper"
@@ -195,6 +195,27 @@ class CheckItem(QFrame):
                 lay.addWidget(box)
 
 
+class DropOverlay(QLabel):
+    """ファイルをドラッグしている間だけ、画面全体に出す案内"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAlignment(Qt.AlignCenter)
+        self.setWordWrap(True)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.hide()
+
+    def show_message(self, text, ok=True):
+        color = "61, 123, 253" if ok else "120, 120, 120"
+        self.setStyleSheet(
+            f"background: rgba({color}, 0.96); color: white; border-radius: 16px;"
+            "font-size: 22px; font-weight: bold; padding: 40px;")
+        self.setText(text)
+        self.setGeometry(self.parentWidget().rect().adjusted(12, 12, -12, -12))
+        self.raise_()
+        self.show()
+
+
 # ---------------------------------------------------------------- 本体
 
 class MainWindow(QMainWindow):
@@ -254,6 +275,16 @@ class MainWindow(QMainWindow):
         outer.addWidget(self.default_bar)
         self.default_bar.setVisible(not is_default_app())
 
+        # ---- 別のファイルも開けることの案内（情報を表示しているときだけ） ----
+        self.drop_hint = QLabel("💡 別のDEBファイルを開きたいときは、この画面にドラッグ＆ドロップするか、"
+                                "右上の「ファイルを選ぶ」を押してください。")
+        self.drop_hint.setWordWrap(True)
+        self.drop_hint.setStyleSheet(
+            "background: #eef4ff; color: #1f4fb0; border: 1px solid #c7d8fb;"
+            "border-radius: 8px; padding: 6px 10px;")
+        self.drop_hint.setVisible(False)
+        outer.addWidget(self.drop_hint)
+
         # ---- 真ん中（ドロップ枠 か 情報） ----
         self.drop = DropArea()
         self.drop.clicked.connect(self.choose_file)
@@ -307,6 +338,8 @@ class MainWindow(QMainWindow):
         self.bottom.setVisible(False)
         outer.addWidget(self.bottom)
 
+        self.overlay = DropOverlay(root)
+
         if first_file:
             self.open_file(first_file)
 
@@ -324,24 +357,41 @@ class MainWindow(QMainWindow):
         if path:
             self.open_file(path)
 
-    def dragEnterEvent(self, e):
-        if not self.busy() and e.mimeData().hasUrls():
+    @staticmethod
+    def _deb_from(e):
+        if e.mimeData().hasUrls():
             for u in e.mimeData().urls():
                 if u.isLocalFile() and u.toLocalFile().lower().endswith(".deb"):
-                    e.acceptProposedAction()
-                    self.drop.set_hover(True)
-                    return
-        e.ignore()
+                    return u.toLocalFile()
+        return None
+
+    def dragEnterEvent(self, e):
+        path = self._deb_from(e)
+        if not path:
+            e.ignore()
+            return
+        e.acceptProposedAction()
+        name = os.path.basename(path)
+        if self.busy():
+            self.overlay.show_message(
+                "⏳ いまは作業中です\n\n終わってから、もう一度ドラッグしてください", ok=False)
+        elif self.drop.isVisible():
+            self.drop.set_hover(True)
+        else:
+            self.overlay.show_message(
+                f"📦 ここで手をはなすと\n「{name}」\nを開きます\n\n"
+                "（いま表示しているファイルから切りかわります）")
 
     def dragLeaveEvent(self, e):
         self.drop.set_hover(False)
+        self.overlay.hide()
 
     def dropEvent(self, e):
         self.drop.set_hover(False)
-        for u in e.mimeData().urls():
-            if u.isLocalFile() and u.toLocalFile().lower().endswith(".deb"):
-                self.open_file(u.toLocalFile())
-                return
+        self.overlay.hide()
+        path = self._deb_from(e)
+        if path and not self.busy():
+            self.open_file(path)
 
     def busy(self):
         return (self.proc is not None and self.proc.state() != QProcess.NotRunning) or \
@@ -353,6 +403,7 @@ class MainWindow(QMainWindow):
         self.info = None
         self.drop.setVisible(False)
         self.scroll.setVisible(True)
+        self.drop_hint.setVisible(True)
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setAlignment(Qt.AlignCenter)
@@ -828,6 +879,11 @@ class MainWindow(QMainWindow):
             "DEBファイルを、コマンドを使わずにかんたんに入れるためのソフトです。<br><br>"
             "作者：飯田顕治<br>ライセンス：MIT<br>"
             f"<a href='{GITHUB_URL}'>{GITHUB_URL}</a>")
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if self.overlay.isVisible():
+            self.overlay.setGeometry(self.overlay.parentWidget().rect().adjusted(12, 12, -12, -12))
 
     def closeEvent(self, e):
         if self.proc is not None and self.proc.state() != QProcess.NotRunning:

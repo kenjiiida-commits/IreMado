@@ -1,7 +1,7 @@
 #!/bin/sh
 # いれ窓の DEB ファイルを作るスクリプト
 set -e
-VERSION=0.1.0
+VERSION=0.1.1
 PKG=iremado
 ROOT=build/${PKG}_${VERSION}_all
 rm -rf build
