@@ -52,6 +52,7 @@ class DebInfo:
     long_description: str = ""
     depends: str = ""
     installed_size_kib: int = 0
+    estimated_size: int = 0       # 中身のファイルを足し算した大きさ（バイト）
     file_size: int = 0
     sha256: str = ""
     display_name: str = ""        # .desktop の Name（日本語があれば日本語）
@@ -177,11 +178,13 @@ def _scan_contents(info):
     sudoers = []
     autostart = []
     boot = []
+    total = 0
     try:
         with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
             for m in tar:
                 p = m.name.lstrip("./")
                 if m.isfile():
+                    total += m.size
                     if m.mode & 0o6000:
                         setuid.append("/" + p)
                     if p.startswith("usr/share/applications/") and p.endswith(".desktop"):
@@ -213,6 +216,7 @@ def _scan_contents(info):
     finally:
         proc.stdout.close()
         proc.wait()
+    info.estimated_size = total
 
     # 表示名とアイコン
     visible = []
@@ -272,9 +276,10 @@ def _simulate_install(info):
     if code != 0:
         if "Unmet dependencies" in text or "unmet" in text.lower():
             info.checks.append(Check(
-                WARN, "必要な部品が見つからないかもしれません",
-                "このUbuntu向けに作られていない可能性があります。"
-                "インストールを試すと失敗することがあります。"))
+                INFO, "必要な部品が、今の一覧では見つかりませんでした",
+                "部品の一覧が古いだけのことがよくあります。インストールを押すと、"
+                "一覧を新しくしてからもう一度ためします。それでも失敗するときは、"
+                "このUbuntu向けのファイルではない可能性があります。"))
         return
     removed = [p.split(":")[0] for p in re.findall(r"^Remv (\S+)", out, re.M)]
     new = [p.split(":")[0] for p in re.findall(r"^Inst (\S+)", out, re.M)]
@@ -427,6 +432,46 @@ def installed_launchers(package):
             if not hidden:
                 result.append((name or os.path.basename(line), line))
     return result
+
+
+GITHUB_RE = re.compile(r"^https?://github\.com/([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+?)(?:\.git)?/?$")
+
+
+def github_repo(homepage):
+    """公式サイトが GitHub なら (持ち主, リポジトリ名) を返す"""
+    m = GITHUB_RE.match((homepage or "").strip())
+    return (m.group(1), m.group(2)) if m else None
+
+
+def latest_github_release(owner, repo, timeout=8):
+    """GitHub の最新リリースを調べて (版, ページのURL) を返す。調べられなければ None"""
+    import json
+    import urllib.request
+    url = f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
+    req = urllib.request.Request(url, headers={
+        "Accept": "application/vnd.github+json", "User-Agent": "IreMado"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read(500_000).decode("utf-8", "replace"))
+    except Exception:
+        return None
+    tag = str(data.get("tag_name") or "").strip()
+    page = str(data.get("html_url") or "")
+    if not tag or not page.startswith("https://github.com/"):
+        return None
+    ver = tag[1:] if tag[:1] in ("v", "V") else tag
+    if not re.fullmatch(r"[0-9][A-Za-z0-9.+~\-]*", ver):
+        return None
+    return ver, page
+
+
+HEX64_RE = re.compile(r"\b([0-9a-fA-F]{64})\b")
+
+
+def find_sha256(text):
+    """貼りつけた文字の中から SHA-256（64文字の16進）を取り出す"""
+    m = HEX64_RE.search(text or "")
+    return m.group(1).lower() if m else ""
 
 
 def simulate_remove(package):

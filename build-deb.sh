@@ -1,7 +1,7 @@
 #!/bin/sh
 # いれ窓の DEB ファイルを作るスクリプト
 set -e
-VERSION=0.1.1
+VERSION=0.2.0
 PKG=iremado
 ROOT=build/${PKG}_${VERSION}_all
 rm -rf build
@@ -37,6 +37,10 @@ Description: Easy DEB package installer for beginners
  It also checks the package for risky contents (such as removing other
  software or adding new software sources) before installing, and lets
  you update, reinstall or uninstall software that is already installed.
+ .
+ Other features: install several .deb files at once with one password,
+ compare the SHA-256 checksum with the one on the download page, check
+ GitHub for a newer release, and keep a history of what was installed.
  .
  The user interface is in Japanese.
 CTRL
