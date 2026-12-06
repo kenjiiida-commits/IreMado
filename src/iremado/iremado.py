@@ -9,10 +9,15 @@ import re
 import shutil
 import subprocess
 import sys
+import ast
+import signal
 import tempfile
+import threading
 import time
 
-from PySide6.QtCore import Qt, QThread, Signal, QProcess, QByteArray, QSize, QUrl
+from PySide6.QtCore import (Qt, QThread, Signal, QProcess, QByteArray, QSize, QUrl,
+                            QStandardPaths, QFileSystemWatcher, QTimer, QLockFile,
+                            QCoreApplication)
 from PySide6.QtGui import QPixmap, QIcon, QFont, QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (
     QApplication, QWidget, QMainWindow, QVBoxLayout, QHBoxLayout, QLabel,
@@ -27,13 +32,16 @@ import debinfo  # noqa: E402
 from debinfo import OK, INFO, WARN, DANGER, BLOCK  # noqa: E402
 
 APP_NAME = "いれ窓"
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.0"
 DESKTOP_ID = "iremado.desktop"
 DEB_MIME = "application/vnd.debian.binary-package"
 HELPER = "/usr/lib/iremado/iremado-helper"
 GITHUB_URL = "https://github.com/kenjiiida-commits/IreMado"
 HISTORY_PATH = os.path.join(os.path.expanduser("~"), ".local", "share", "iremado", "history.json")
 HISTORY_MAX = 500
+AUTOSTART_PATH = os.path.join(os.path.expanduser("~"), ".config", "autostart", "iremado-watch.desktop")
+WATCH_PID = os.path.join(os.path.expanduser("~"), ".cache", "iremado", "watch.pid")
+TAZUNE_URL = "https://github.com/kenjiiida-commits/TazuneMado"
 
 LEVEL_STYLE = {
     OK: ("✅", "#e8f5e9", "#2e7d32"),
@@ -141,7 +149,258 @@ class LatestThread(QThread):
         self.package, self.owner, self.repo = package, owner, repo
 
     def run(self):
-        self.done.emit(self.package, debinfo.latest_github_release(self.owner, self.repo))
+        self.done.emit(self.package, debinfo.github_release(self.owner, self.repo))
+
+
+class UpdateCheckThread(QThread):
+    """DEB から入れた GitHub のソフトを全部調べる"""
+    progress = Signal(int, int, str)
+    done = Signal(list, int)
+
+    def run(self):
+        pkgs = debinfo.github_packages()
+        items, failed = [], 0
+        for i, p in enumerate(pkgs):
+            self.progress.emit(i + 1, len(pkgs), p["name"])
+            rel = debinfo.github_release(p["owner"], p["repo"])
+            if not rel:
+                failed += 1
+                continue
+            asset = debinfo.pick_deb_asset(rel, p["package"])
+            item = dict(p)
+            item.update({"latest": rel["version"], "page": rel["page"], "asset": asset})
+            if asset:
+                item["sha"], item["sha_from"] = debinfo.release_sha256(rel, asset)
+            item["newer"] = bool(asset) and debinfo.compare_versions(rel["version"], "gt", p["version"])
+            items.append(item)
+        self.done.emit(items, failed)
+
+
+class DownloadThread(QThread):
+    """GitHub から DEB をダウンロードして、指紋を確かめる"""
+    progress = Signal(int, int, str, int, int)
+    done = Signal(list)
+
+    def __init__(self, items, folder):
+        super().__init__()
+        self.items, self.folder = items, folder
+
+    def run(self):
+        results = []
+        for i, it in enumerate(self.items):
+            name = it["asset"]["name"]
+            dest = unique_path(self.folder, name)
+            try:
+                debinfo.download_file(
+                    it["asset"]["url"], dest,
+                    lambda d, t, i=i, n=name: self.progress.emit(i + 1, len(self.items), n, d, t))
+                results.append({"path": dest, "sha": it.get("sha", ""),
+                                "sha_from": it.get("sha_from", ""), "error": ""})
+            except Exception as e:
+                results.append({"path": "", "sha": "", "sha_from": "", "name": name,
+                                "error": f"{name} をダウンロードできませんでした（{e}）"})
+        self.done.emit(results)
+
+
+def unique_path(folder, name):
+    os.makedirs(folder, exist_ok=True)
+    base, ext = os.path.splitext(name)
+    path = os.path.join(folder, name)
+    n = 2
+    while os.path.exists(path):
+        path = os.path.join(folder, f"{base} ({n}){ext}")
+        n += 1
+    return path
+
+
+def download_folder():
+    d = QStandardPaths.writableLocation(QStandardPaths.DownloadLocation)
+    return d or os.path.expanduser("~/Downloads")
+
+
+def notify(title, body, wait_action=None):
+    """画面のすみにお知らせを出す。wait_action を渡すとボタンを付けて、押されたら True"""
+    cmd = ["notify-send", "--app-name=いれ窓", "--icon=iremado"]
+    if wait_action:
+        cmd += ["-A", f"open={wait_action}"]
+    cmd += [title, body]
+    try:
+        if wait_action:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            return r.stdout.strip() == "open"
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return False
+
+
+def self_command(*args):
+    """いれ窓自身を起動するコマンド"""
+    if os.path.exists("/usr/bin/iremado"):
+        return ["/usr/bin/iremado", *args]
+    return [sys.executable, os.path.abspath(__file__), *args]
+
+
+def find_tazunemado():
+    """たずね窓の起動用 .desktop を探す"""
+    dirs = ["/usr/share/applications", os.path.expanduser("~/.local/share/applications")]
+    for d in dirs:
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for n in names:
+            if not n.endswith(".desktop"):
+                continue
+            path = os.path.join(d, n)
+            try:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    text = f.read(20000)
+            except OSError:
+                continue
+            if "たずね窓" in text or "TazuneMado" in text or "tazunemado" in n.lower():
+                return path
+    return ""
+
+
+def dock_list():
+    r = subprocess.run(["gsettings", "get", "org.gnome.shell", "favorite-apps"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    text = r.stdout.strip()
+    if text.startswith("@as"):
+        text = text[3:].strip()
+    try:
+        val = ast.literal_eval(text)
+        return list(val) if isinstance(val, (list, tuple)) else None
+    except (ValueError, SyntaxError):
+        return None
+
+
+def add_to_dock(desktop_path):
+    """左のドック（お気に入り）にソフトを置く。(成功, メッセージ)"""
+    app_id = os.path.basename(desktop_path)
+    apps = dock_list()
+    if apps is None:
+        return False, "ドックの設定を読めませんでした。"
+    if app_id in apps:
+        return True, "すでにドックに置いてあります。"
+    apps.append(app_id)
+    value = "[" + ", ".join("'" + a.replace("\\", "").replace("'", "") + "'" for a in apps) + "]"
+    r = subprocess.run(["gsettings", "set", "org.gnome.shell", "favorite-apps", value],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        return False, "ドックに置けませんでした。" + r.stderr
+    return True, "左のドックに置きました！"
+
+
+# ---------------------------------------------------------------- ダウンロードフォルダーの見張り
+
+def watch_enabled():
+    return os.path.exists(AUTOSTART_PATH)
+
+
+def watcher_running():
+    try:
+        with open(WATCH_PID) as f:
+            pid = int(f.read().strip())
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            cmd = f.read().decode("utf-8", "replace")
+        return pid if ("iremado" in cmd and "--watch" in cmd) else 0
+    except (OSError, ValueError):
+        return 0
+
+
+def set_watch(enabled):
+    if enabled:
+        os.makedirs(os.path.dirname(AUTOSTART_PATH), exist_ok=True)
+        with open(AUTOSTART_PATH, "w", encoding="utf-8") as f:
+            f.write("[Desktop Entry]\nType=Application\nName=IreMado watcher\n"
+                    "Name[ja]=いれ窓（ダウンロードの見張り）\n"
+                    "Comment=Notify when a new .deb file is downloaded\n"
+                    "Exec=iremado --watch\nIcon=iremado\nNoDisplay=true\n"
+                    "X-GNOME-Autostart-enabled=true\n")
+        if not watcher_running():
+            subprocess.Popen(self_command("--watch"), start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        try:
+            os.remove(AUTOSTART_PATH)
+        except OSError:
+            pass
+        pid = watcher_running()
+        if pid:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+
+class DownloadWatcher:
+    """ダウンロードフォルダーに新しい DEB が来たらお知らせする（画面なしで動く）"""
+
+    def __init__(self):
+        self.folder = download_folder()
+        self.known = set(self.list_debs())
+        self.pending = {}
+        self.fs = QFileSystemWatcher([self.folder])
+        self.fs.directoryChanged.connect(self.on_change)
+        self.timer = QTimer()
+        self.timer.timeout.connect(self.check_pending)
+        self.timer.start(2000)
+
+    def list_debs(self):
+        try:
+            return [n for n in os.listdir(self.folder) if n.lower().endswith(".deb")]
+        except OSError:
+            return []
+
+    def on_change(self, _path):
+        for n in self.list_debs():
+            if n not in self.known and n not in self.pending:
+                self.pending[n] = -1
+
+    def check_pending(self):
+        for n, last in list(self.pending.items()):
+            path = os.path.join(self.folder, n)
+            if not os.path.exists(path):
+                del self.pending[n]
+                continue
+            if os.path.exists(path + ".part") or os.path.exists(path + ".crdownload"):
+                continue
+            size = os.path.getsize(path)
+            if size > 0 and size == last:
+                del self.pending[n]
+                self.known.add(n)
+                threading.Thread(target=self.ask, args=(path,), daemon=True).start()
+            else:
+                self.pending[n] = size
+
+    @staticmethod
+    def ask(path):
+        if notify("新しいDEBファイルがダウンロードされました", os.path.basename(path),
+                  wait_action="いれ窓で開く"):
+            subprocess.Popen(self_command(path), start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def run_watcher():
+    app = QCoreApplication(sys.argv)
+    os.makedirs(os.path.dirname(WATCH_PID), exist_ok=True)
+    lock = QLockFile(WATCH_PID + ".lock")
+    if not lock.tryLock(100):
+        return 0   # すでに見張っている
+    with open(WATCH_PID, "w") as f:
+        f.write(str(os.getpid()))
+    signal.signal(signal.SIGTERM, lambda *_: app.quit())
+    tick = QTimer()          # Python が SIGTERM を受け取れるように
+    tick.timeout.connect(lambda: None)
+    tick.start(500)
+    w = DownloadWatcher()  # noqa: F841
+    code = app.exec()
+    lock.unlock()
+    return code
 
 
 # ---------------------------------------------------------------- 記録
@@ -292,6 +551,7 @@ class UninstallDialog(QDialog):
 class DropArea(QFrame):
     """ファイルを落とせる大きな枠"""
     clicked = Signal()
+    updates = Signal()
 
     def __init__(self):
         super().__init__()
@@ -319,6 +579,10 @@ class DropArea(QFrame):
         tip.setAlignment(Qt.AlignCenter)
         tip.setStyleSheet("color: #888; margin-top: 12px;")
         lay.addWidget(tip)
+        upd = QPushButton("🔄  入れたソフトに新しい版がないか調べる")
+        upd.setStyleSheet("margin-top: 18px;")
+        upd.clicked.connect(self.updates)
+        lay.addWidget(upd, 0, Qt.AlignCenter)
 
     def set_hover(self, on):
         self.setProperty("hover", "true" if on else "false")
@@ -395,11 +659,15 @@ class MainWindow(QMainWindow):
         self.proc = None
         self.log = ""
         self.last_action = ""
+        self.last_code = 0
+        self.last_names = []
         self.current_installed = ""
         self.batch = []            # まとめて入れるときの DebInfo の一覧
         self.mode = "empty"
         self.pending = []          # 実行中の作業の記録（あとで history に書く）
         self.latest_threads = []
+        self.expected_sha = {}     # ダウンロードしたファイル → (正しい指紋, どこから)
+        self.release = None
 
         root = QWidget()
         root.setObjectName("root")
@@ -419,7 +687,12 @@ class MainWindow(QMainWindow):
         self.open_btn.clicked.connect(self.choose_file)
         menu_btn = QPushButton("☰")
         menu = QMenu(self)
+        menu.addAction("🔄 入れたソフトに新しい版がないか調べる", self.check_updates)
         menu.addAction("いれ窓で入れたソフトの記録", self.show_history)
+        self.watch_action = menu.addAction("ダウンロードフォルダーを見張る（新しいDEBが来たら知らせる）")
+        self.watch_action.setCheckable(True)
+        self.watch_action.setChecked(watch_enabled())
+        self.watch_action.toggled.connect(self.toggle_watch)
         menu.addAction("DEBファイルをダブルクリックで開けるようにする", self.make_default)
         menu.addAction("途中で止まったインストールを修復する", self.repair)
         menu.addSeparator()
@@ -459,6 +732,7 @@ class MainWindow(QMainWindow):
         # ---- 真ん中（ドロップ枠 か 情報） ----
         self.drop = DropArea()
         self.drop.clicked.connect(self.choose_file)
+        self.drop.updates.connect(self.check_updates)
         outer.addWidget(self.drop, 1)
 
         self.scroll = QScrollArea()
@@ -498,8 +772,12 @@ class MainWindow(QMainWindow):
         self.repair_btn = QPushButton("🔧 修復する")
         self.repair_btn.setVisible(False)
         self.repair_btn.clicked.connect(self.repair)
+        self.tazune_btn = QPushButton("🤔 たずね窓に相談")
+        self.tazune_btn.setVisible(False)
+        self.tazune_btn.clicked.connect(self.ask_tazunemado)
         logrow.addWidget(self.log_btn)
         logrow.addWidget(self.repair_btn)
+        logrow.addWidget(self.tazune_btn)
         logrow.addStretch(1)
         bl.addLayout(logrow)
         self.log_view = QPlainTextEdit()
@@ -617,6 +895,13 @@ class MainWindow(QMainWindow):
             pass
 
     def on_analyzed(self, infos):
+        for inf in infos:
+            exp = self.expected_sha.get(inf.path)
+            if exp and exp[0] and inf.sha256 and exp[0] != inf.sha256:
+                inf.checks.insert(0, debinfo.Check(
+                    BLOCK, "指紋が一致しません",
+                    f"{exp[1]}に書かれた指紋と、ダウンロードしたファイルの指紋が違います。"
+                    "途中で壊れたか、すり替えられた可能性があるので入れられません。"))
         if len(infos) == 1:
             self.show_info(infos[0])
         else:
@@ -753,6 +1038,18 @@ class MainWindow(QMainWindow):
         self.sha_result.setVisible(False)
         cl.addWidget(self.sha_result)
         self.sha_edit.textChanged.connect(self.check_sha)
+        exp = self.expected_sha.get(info.path)
+        if exp and exp[0]:
+            self.sha_edit.setText(exp[0])
+            src = QLabel(f"（正しい指紋は、GitHub の{exp[1]}から自動で入れました）"
+                         if exp[1] != "GitHub" else "（正しい指紋は、GitHub の記録から自動で入れました）")
+            src.setStyleSheet("color: #666; font-size: 12px;")
+            cl.addWidget(src)
+        elif exp:
+            src = QLabel("ℹ️ このリリースには指紋が書かれていなかったので、自動で照合できませんでした。")
+            src.setStyleSheet("color: #666; font-size: 12px;")
+            src.setWordWrap(True)
+            cl.addWidget(src)
         # 安全チェック
         safe = QFrame()
         safe.setObjectName("card")
@@ -818,26 +1115,213 @@ class MainWindow(QMainWindow):
         self.latest_threads.append(t)
         t.start()
 
-    def on_latest(self, package, result):
+    def on_latest(self, package, release):
         info = self.info
-        if not info or info.package != package or not result:
+        if not info or info.package != package or not release:
             return
         try:
             label = self.latest_label
             label.isVisible()
         except RuntimeError:
             return
-        latest, page = result
+        latest, page = release["version"], release["page"]
+        asset = debinfo.pick_deb_asset(release, info.package)
         if debinfo.compare_versions(latest, "gt", info.version):
             label.setStyleSheet("background: #fff8e1; color: #8a5300; border-radius: 8px; padding: 8px;")
             label.setText(f"🆕 GitHub に、このファイルより新しい版 <b>{latest}</b> が公開されています。"
                           f"<a href='{page}'>リリースのページを開く</a>")
+            if asset:
+                installed = debinfo.installed_version(info.package)
+                btn = QPushButton(f"⬇️  新しい版 {latest} をダウンロードして"
+                                  + ("更新" if installed else "開く"))
+                btn.setObjectName("primary")
+                sha, sha_from = debinfo.release_sha256(release, asset)
+                item = {"name": info.display_name or info.package, "package": info.package,
+                        "asset": asset, "sha": sha, "sha_from": sha_from}
+                btn.clicked.connect(lambda: self.download_and_open([item]))
+                label.parentWidget().layout().insertWidget(
+                    label.parentWidget().layout().indexOf(label) + 1, btn, 0, Qt.AlignLeft)
         elif debinfo.compare_versions(latest, "eq", info.version):
             label.setStyleSheet("color: #2e7d32;")
             label.setText("✅ GitHub で公開されている最新の版です。")
         else:
             return
         label.setVisible(True)
+
+    # ---------- ダウンロード ----------
+    def download_and_open(self, items):
+        if self.busy() or not items:
+            return
+        self.info = None
+        self.drop.setVisible(False)
+        self.drop_hint.setVisible(False)
+        self.scroll.setVisible(True)
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setAlignment(Qt.AlignCenter)
+        self.dl_label = QLabel("🌐 GitHub からダウンロードしています…")
+        self.dl_label.setAlignment(Qt.AlignCenter)
+        self.dl_label.setStyleSheet("font-size: 16px; color: #555;")
+        self.dl_bar = QProgressBar()
+        self.dl_bar.setMinimumWidth(420)
+        lay.addWidget(self.dl_label)
+        lay.addWidget(self.dl_bar, 0, Qt.AlignCenter)
+        note = QLabel(f"保存先：{download_folder()}")
+        note.setStyleSheet("color: #888;")
+        note.setAlignment(Qt.AlignCenter)
+        lay.addWidget(note)
+        self.scroll.setWidget(w)
+        self.bottom.setVisible(False)
+        self.open_btn.setEnabled(False)
+        self.thread = DownloadThread(items, download_folder())
+        self.thread.progress.connect(self.on_download_progress)
+        self.thread.done.connect(self.on_downloaded)
+        self.thread.start()
+
+    def on_download_progress(self, i, n, name, done, total):
+        try:
+            extra = f"（{i} / {n} 個目）\n" if n > 1 else ""
+            self.dl_label.setText(f"🌐 GitHub からダウンロードしています…\n{extra}{name}")
+            if total:
+                self.dl_bar.setRange(0, 100)
+                self.dl_bar.setValue(int(done * 100 / total))
+            else:
+                self.dl_bar.setRange(0, 0)
+        except RuntimeError:
+            pass
+
+    def on_downloaded(self, results):
+        self.open_btn.setEnabled(True)
+        errors = [r["error"] for r in results if r["error"]]
+        paths = [r["path"] for r in results if r["path"]]
+        for r in results:
+            if r["path"]:
+                self.expected_sha[os.path.abspath(r["path"])] = (r["sha"], r["sha_from"])
+        if errors:
+            QMessageBox.warning(self, APP_NAME,
+                                "\n".join(errors) + "\n\nインターネットにつながっているか確かめてください。")
+        if paths:
+            self.open_files(paths)
+        else:
+            self.go_home()
+
+    def go_home(self):
+        self.info = None
+        self.batch = []
+        self.mode = "empty"
+        self.scroll.setVisible(False)
+        self.drop_hint.setVisible(False)
+        self.bottom.setVisible(False)
+        self.drop.setVisible(True)
+
+    # ---------- まとめて更新 ----------
+    def check_updates(self):
+        if self.busy():
+            return
+        self.info = None
+        self.drop.setVisible(False)
+        self.drop_hint.setVisible(False)
+        self.scroll.setVisible(True)
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setAlignment(Qt.AlignCenter)
+        self.upd_label = QLabel("🔄 入れたソフトに新しい版がないか、GitHub で調べています…")
+        self.upd_label.setAlignment(Qt.AlignCenter)
+        self.upd_label.setStyleSheet("font-size: 16px; color: #555;")
+        lay.addWidget(self.upd_label)
+        self.scroll.setWidget(w)
+        self.bottom.setVisible(False)
+        self.open_btn.setEnabled(False)
+        self.thread = UpdateCheckThread()
+        self.thread.progress.connect(self.on_update_progress)
+        self.thread.done.connect(self.show_updates)
+        self.thread.start()
+
+    def on_update_progress(self, i, n, name):
+        try:
+            self.upd_label.setText(f"🔄 入れたソフトに新しい版がないか、GitHub で調べています…\n\n"
+                                   f"（{i} / {n}）{name}")
+        except RuntimeError:
+            pass
+
+    def show_updates(self, items, failed):
+        self.open_btn.setEnabled(True)
+        self.mode = "updates"
+        self.info = None
+        self.batch = []
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        newer = [it for it in items if it["newer"]]
+        latest = [it for it in items if not it["newer"] and it.get("asset")
+                  and debinfo.compare_versions(it["latest"], "eq", it["version"])]
+        if newer:
+            head = (f"<b style='font-size:18px'>🆕 新しい版があるソフト：{len(newer)} 個</b>"
+                    "<span style='color:#666'>　更新したいものにチェックを入れて、下のボタンを押してください。</span>")
+        else:
+            head = "<b style='font-size:18px'>✅ 新しい版のあるソフトはありませんでした</b>"
+        t = QLabel(head)
+        t.setWordWrap(True)
+        lay.addWidget(t)
+        self.update_checks = []
+        for it in newer:
+            row = QFrame()
+            row.setObjectName("card")
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(12, 8, 12, 8)
+            cb = QCheckBox()
+            cb.setChecked(True)
+            cb.toggled.connect(self.update_buttons)
+            rl.addWidget(cb)
+            texts = QVBoxLayout()
+            texts.addWidget(QLabel(f"<b style='font-size:15px'>{it['name']}</b>"
+                                   f"　<span style='color:#666'>{it['version']} → "
+                                   f"<b style='color:#2e7d32'>{it['latest']}</b></span>"))
+            sha_note = ("🔐 指紋を自動で照合します" if it.get("sha")
+                        else "ℹ️ 指紋が公開されていないため、照合はできません")
+            sub = QLabel(f"{sha_note}　<a href='{it['page']}'>リリースのページ</a>")
+            sub.setOpenExternalLinks(True)
+            sub.setStyleSheet("color: #555;")
+            texts.addWidget(sub)
+            rl.addLayout(texts, 1)
+            lay.addWidget(row)
+            self.update_checks.append((it, cb))
+        if latest:
+            names = "、".join(it["name"] for it in latest)
+            l2 = QLabel(f"✅ 最新の版が入っているソフト：{len(latest)} 個（{names}）")
+            l2.setWordWrap(True)
+            l2.setStyleSheet("color: #2e7d32; margin-top: 8px;")
+            lay.addWidget(l2)
+        if not items and not failed:
+            l3 = QLabel("GitHub で配られているソフトで、DEBファイルから入れたものは見つかりませんでした。")
+            l3.setWordWrap(True)
+            lay.addWidget(l3)
+        if failed:
+            l4 = QLabel(f"⚠️ {failed} 個のソフトは調べられませんでした。インターネットにつながっていないか、"
+                        "GitHub の「1時間に調べられる回数」を超えたのかもしれません。しばらくしてからためしてください。")
+            l4.setWordWrap(True)
+            l4.setStyleSheet("color: #b26a00; margin-top: 8px;")
+            lay.addWidget(l4)
+        note = QLabel("調べるのは、DEBファイルから入れたソフトのうち、公式サイトが GitHub のものだけです。"
+                      "Ubuntu の「ソフトウェアの更新」で更新されるソフトは含みません。")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #888; margin-top: 8px;")
+        lay.addWidget(note)
+        lay.addStretch(1)
+        self.scroll.setWidget(w)
+        self.reset_bottom()
+        self.clear_buttons()
+        self.main_buttons = []
+        self.confirm.setVisible(False)
+        self.batch_summary = QLabel()
+        self.btn_row.addWidget(self.batch_summary, 1)
+        self.add_button("閉じる", self.go_home)
+        self.batch_btn = self.add_button("⬇️  ダウンロードしてまとめて更新", self.download_updates, "primary")
+        self.update_buttons()
+
+    def download_updates(self):
+        sel = [it for it, cb in getattr(self, "update_checks", []) if cb.isChecked()]
+        self.download_and_open(sel)
 
     def show_scripts(self):
         d = tempfile.mkdtemp(prefix="iremado-view-")
@@ -884,6 +1368,7 @@ class MainWindow(QMainWindow):
         self.progress.setVisible(False)
         self.log_btn.setVisible(False)
         self.repair_btn.setVisible(False)
+        self.tazune_btn.setVisible(False)
         self.log_view.setVisible(False)
         self.log_btn.setText("くわしい記録を見る")
 
@@ -919,6 +1404,8 @@ class MainWindow(QMainWindow):
                 status.setText(f"✔️ 同じ版（{installed}）がすでに入っています。")
                 self.btn_row.addWidget(status, 1)
                 self.add_button("▶️  起動する", self.launch)
+                if debinfo.installed_launchers(info.package):
+                    self.add_button("📌 ドックに置く", self.pin_to_dock)
                 self.main_buttons.append(
                     self.add_button("🔁  同じ版を入れ直す",
                                     lambda: self.install(["--reinstall"])))
@@ -936,6 +1423,14 @@ class MainWindow(QMainWindow):
         self.update_buttons()
 
     def update_buttons(self):
+        if self.mode == "updates":
+            n = sum(1 for _, cb in getattr(self, "update_checks", []) if cb.isChecked())
+            self.batch_summary.setText(f"{n} 個を選んでいます。" if n else "")
+            self.batch_btn.setText(f"⬇️  {n} 個をダウンロードしてまとめて更新" if n
+                                   else "⬇️  ダウンロードしてまとめて更新")
+            self.batch_btn.setEnabled(n > 0)
+            self.batch_btn.setVisible(bool(getattr(self, "update_checks", [])))
+            return
         if self.mode == "batch":
             sel = self.batch_selected()
             danger = any(inf.has_danger for inf in sel)
@@ -1048,6 +1543,7 @@ class MainWindow(QMainWindow):
         self.log_view.clear()
         self.result_label.setVisible(False)
         self.repair_btn.setVisible(False)
+        self.tazune_btn.setVisible(False)
         self.stage_label.setVisible(True)
         self.stage_label.setText("🔑 パスワードを入れてください（Ubuntuにログインするときのパスワードです）")
         self.progress.setVisible(True)
@@ -1106,6 +1602,8 @@ class MainWindow(QMainWindow):
         self.stage_label.setVisible(False)
         self.progress.setVisible(False)
         ok = (code == 0)
+        self.last_code = code
+        self.last_names = [e["name"] for e in self.pending]
         if self.pending and code not in (126, 127):  # パスワードを取り消したときは記録しない
             for e in self.pending:
                 e["ok"] = ok
@@ -1151,6 +1649,8 @@ class MainWindow(QMainWindow):
                 b.setEnabled(bool(launchers))
                 if not launchers:
                     b.setToolTip("このソフトはメニューから起動するタイプではありません")
+                if launchers:
+                    self.add_button("📌 ドックに置く", self.pin_to_dock)
                 self.add_button("📂 ほかのファイルを開く", self.choose_file)
                 self.confirm.setVisible(False)
         elif self.mode == "batch" and self.batch:
@@ -1165,6 +1665,12 @@ class MainWindow(QMainWindow):
         self.log_btn.setVisible(True)
         if not ok and "dpkg was interrupted" in self.log:
             self.repair_btn.setVisible(True)
+        self.tazune_btn.setVisible(not ok and self.last_code not in (126, 127))
+        # ほかの窓を見ていたら、終わったことを知らせる
+        if not self.isActiveWindow():
+            notify("いれ窓：" + ("終わりました" if ok else "うまくいきませんでした"),
+                   self.result_label.text().replace("✅ 成功　", "").replace("❌ 失敗　", ""))
+            QApplication.alert(self)
 
     # ---------- まとめて入れる ----------
     def show_batch(self, infos):
@@ -1233,6 +1739,9 @@ class MainWindow(QMainWindow):
                 status += "　<span style='color:#c62828;font-weight:bold'>⛔ 強い注意があります</span>"
             elif can and any(c.level == WARN for c in inf.checks):
                 status += "　<span style='color:#b26a00'>⚠️ 注意があります</span>"
+            exp = self.expected_sha.get(inf.path)
+            if can and exp and exp[0] == inf.sha256:
+                status += "　<span style='color:#2e7d32'>🔐 指紋一致</span>"
             st = QLabel(status)
             st.setWordWrap(True)
             st.setStyleSheet("color: #444;")
@@ -1313,13 +1822,63 @@ class MainWindow(QMainWindow):
 
     def start_desktop(self, path):
         if shutil.which("gio"):
-            ok = QProcess.startDetached("gio", ["launch", path])
+            ok = QProcess.startDetached("gio", ["launch", path])[0]
         elif shutil.which("gtk-launch"):
-            ok = QProcess.startDetached("gtk-launch", [os.path.basename(path)])
+            ok = QProcess.startDetached("gtk-launch", [os.path.basename(path)])[0]
         else:
             ok = False
         if not ok:
             QMessageBox.warning(self, APP_NAME, "起動できませんでした。アプリ一覧から起動してみてください。")
+
+    def pin_to_dock(self):
+        launchers = debinfo.installed_launchers(self.info.package)
+        if not launchers:
+            return
+        ok, msg = add_to_dock(launchers[0][1])
+        (QMessageBox.information if ok else QMessageBox.warning)(self, APP_NAME, msg)
+
+    # ---------- たずね窓に相談 ----------
+    def ask_tazunemado(self):
+        name = "、".join(self.last_names) or (self.info.display_name if self.info else "")
+        fname = os.path.basename(self.info.path) if self.info else ""
+        lines = [ln for ln in self.log.splitlines()
+                 if ln.strip() and not ln.startswith(("pmstatus:", "dlstatus:", "IREMADO-STAGE"))]
+        tail = "\n".join(lines[-40:])
+        reason = self.result_label.text().replace("❌ 失敗　", "")
+        text = ("Ubuntu でソフトのインストール（DEBファイル）に失敗しました。\n"
+                f"ソフト：{name}" + (f"（{fname}）" if fname else "") + "\n"
+                f"いれ窓の説明：{reason}\n\n"
+                f"エラーの記録（最後の部分）：\n{tail}\n\n"
+                "どういう意味で、どうすれば直せますか？初心者にもわかるように教えてください。")
+        QGuiApplication.clipboard().setText(text)
+        desktop = find_tazunemado()
+        if desktop:
+            self.start_desktop(desktop)
+            QMessageBox.information(
+                self, APP_NAME,
+                "相談する文をコピーしました。\n\n"
+                "たずね窓が開いたら、入力欄をクリックして Ctrl + V で貼りつけ、送ってください。")
+        else:
+            r = QMessageBox.question(
+                self, APP_NAME,
+                "相談する文をコピーしました。\n\n"
+                "たずね窓（Ubuntu の困りごとを AI に聞けるソフト）が入っていないようです。\n"
+                "たずね窓の配布ページを開きますか？\n"
+                "（ほかの AI に Ctrl + V で貼りつけて聞くこともできます）")
+            if r == QMessageBox.Yes:
+                QDesktopServices.openUrl(QUrl(TAZUNE_URL))
+
+    # ---------- ダウンロードフォルダーの見張り ----------
+    def toggle_watch(self, on):
+        set_watch(on)
+        if on:
+            QMessageBox.information(
+                self, APP_NAME,
+                f"ダウンロードフォルダー（{download_folder()}）の見張りを始めました。\n\n"
+                "新しい DEB ファイルがダウンロードされると、画面の上にお知らせが出ます。"
+                "「いれ窓で開く」を押すと、すぐに開けます。\n\n"
+                "パソコンを起動したときも、自動で見張りを始めます。"
+                "やめたいときは、もう一度このメニューを押してください。")
 
     # ---------- その他 ----------
     def make_default(self):
@@ -1383,6 +1942,8 @@ def app_icon():
 
 
 def main():
+    if "--watch" in sys.argv[1:]:
+        sys.exit(run_watcher())
     app = QApplication(sys.argv)
     app.setApplicationName("iremado")
     app.setDesktopFileName("iremado")

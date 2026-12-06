@@ -443,8 +443,11 @@ def github_repo(homepage):
     return (m.group(1), m.group(2)) if m else None
 
 
-def latest_github_release(owner, repo, timeout=8):
-    """GitHub の最新リリースを調べて (版, ページのURL) を返す。調べられなければ None"""
+def github_release(owner, repo, timeout=10):
+    """GitHub の最新リリースを調べて dict を返す。調べられなければ None
+
+    {"version", "page", "notes", "assets": [{"name", "url", "size", "digest"}]}
+    """
     import json
     import urllib.request
     url = f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
@@ -452,7 +455,7 @@ def latest_github_release(owner, repo, timeout=8):
         "Accept": "application/vnd.github+json", "User-Agent": "IreMado"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = json.loads(r.read(500_000).decode("utf-8", "replace"))
+            data = json.loads(r.read(2_000_000).decode("utf-8", "replace"))
     except Exception:
         return None
     tag = str(data.get("tag_name") or "").strip()
@@ -462,7 +465,128 @@ def latest_github_release(owner, repo, timeout=8):
     ver = tag[1:] if tag[:1] in ("v", "V") else tag
     if not re.fullmatch(r"[0-9][A-Za-z0-9.+~\-]*", ver):
         return None
-    return ver, page
+    assets = []
+    for a in data.get("assets") or []:
+        name = str(a.get("name") or "")
+        dl = str(a.get("browser_download_url") or "")
+        if name and dl.startswith("https://github.com/"):
+            digest = str(a.get("digest") or "")
+            digest = digest[7:].lower() if digest.startswith("sha256:") else ""
+            assets.append({"name": name, "url": dl, "size": int(a.get("size") or 0),
+                           "digest": digest if re.fullmatch(r"[0-9a-f]{64}", digest) else ""})
+    return {"version": ver, "page": page, "notes": str(data.get("body") or ""),
+            "assets": assets}
+
+
+def latest_github_release(owner, repo, timeout=8):
+    """GitHub の最新リリースを調べて (版, ページのURL) を返す。調べられなければ None"""
+    rel = github_release(owner, repo, timeout)
+    return (rel["version"], rel["page"]) if rel else None
+
+
+def pick_deb_asset(release, package=""):
+    """リリースの添付ファイルから、このパソコン用の DEB を1つ選ぶ"""
+    arch = system_arch() or "amd64"
+    debs = [a for a in release.get("assets", []) if a["name"].lower().endswith(".deb")]
+    good = []
+    for a in debs:
+        n = a["name"].lower()
+        m = re.search(r"_([a-z0-9]+)\.deb$", n)
+        a_arch = m.group(1) if m else ""
+        if a_arch in ("all", arch) or a_arch not in KNOWN_ARCHES:
+            good.append(a)
+    if not good:
+        return None
+    if package:
+        same = [a for a in good if a["name"].lower().startswith(package.lower() + "_")]
+        if same:
+            return same[0]
+    return good[0]
+
+
+KNOWN_ARCHES = {"amd64", "arm64", "armhf", "armel", "i386", "ppc64el", "riscv64", "s390x", "all"}
+
+
+def release_sha256(release, asset):
+    """そのファイルの正しい指紋を探す（GitHub の記録 → リリースの説明文の順）"""
+    if asset.get("digest"):
+        return asset["digest"], "GitHub"
+    notes = release.get("notes", "")
+    name = asset["name"]
+    idx = notes.find(name)
+    if idx >= 0:
+        m = HEX64_RE.search(notes, idx)
+        if m:
+            return m.group(1).lower(), "リリースの説明"
+    found = {h.lower() for h in HEX64_RE.findall(notes)}
+    if len(found) == 1:
+        return found.pop(), "リリースの説明"
+    return "", ""
+
+
+def download_file(url, dest, progress=None, timeout=30, max_size=4 * 1024 ** 3):
+    """URL のファイルを dest に保存する。progress(読んだ量, 全体) を呼ぶ"""
+    import urllib.request
+    if not url.startswith("https://github.com/"):
+        raise ValueError("GitHub 以外からはダウンロードしません")
+    req = urllib.request.Request(url, headers={"User-Agent": "IreMado"})
+    tmp = dest + ".part"
+    with urllib.request.urlopen(req, timeout=timeout) as r, open(tmp, "wb") as f:
+        total = int(r.headers.get("Content-Length") or 0)
+        done = 0
+        while True:
+            chunk = r.read(256 * 1024)
+            if not chunk:
+                break
+            done += len(chunk)
+            if done > max_size:
+                raise ValueError("ファイルが大きすぎます")
+            f.write(chunk)
+            if progress:
+                progress(done, total)
+    os.replace(tmp, dest)
+    return dest
+
+
+def local_only(package):
+    """apt の入手先からではなく、DEB ファイルから入れたソフトかどうか"""
+    code, out, _ = run(["apt-cache", "policy", package])
+    if code != 0:
+        return True
+    in_table = False
+    sources = []
+    for line in out.splitlines():
+        if "Version table:" in line:
+            in_table = True
+            continue
+        if in_table and re.match(r"^\s+\d+ ", line):
+            sources.append(line.split(None, 1)[1].strip())
+    return all("/var/lib/dpkg/status" in src for src in sources) if sources else True
+
+
+def github_packages():
+    """DEB ファイルから入れた、公式サイトが GitHub のソフトの一覧"""
+    code, out, _ = run(["dpkg-query", "-W",
+                        "-f=${Package}\t${Version}\t${Homepage}\t${db:Status-Abbrev}\n"])
+    result = []
+    if code != 0:
+        return result
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 4 or not parts[3].startswith("ii"):
+            continue
+        pkg, ver, home = parts[0], parts[1], parts[2]
+        repo = github_repo(home)
+        if repo and local_only(pkg):
+            result.append({"package": pkg, "version": ver, "owner": repo[0], "repo": repo[1],
+                           "name": display_name_of(pkg)})
+    return result
+
+
+def display_name_of(package):
+    """入っているソフトの表示名（.desktop の名前）"""
+    launchers = installed_launchers(package)
+    return launchers[0][0] if launchers else package
 
 
 HEX64_RE = re.compile(r"\b([0-9a-fA-F]{64})\b")
