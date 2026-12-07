@@ -4,8 +4,8 @@
 # MIT License
 #
 # pkexec から呼ばれます。できることは次の3つだけに絞っています。
-#   install  [--reinstall] [--allow-downgrade] <DEBファイル> <パッケージ名> <SHA-256> [...くり返し]
-#   remove   [--purge] <パッケージ名>
+#   install  <DEBファイル> <パッケージ名> <SHA-256> [--reinstall] [--allow-downgrade]
+#   remove   <パッケージ名>
 #   repair   （途中で止まったインストールを直す）
 #
 # 終了コード:
@@ -23,7 +23,6 @@ import tempfile
 PKG_RE = re.compile(r"^[a-z0-9][a-z0-9+.\-]+$")
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 MAX_SIZE = 4 * 1024 ** 3
-MAX_FILES = 30
 PROTECTED = {"apt", "dpkg", "libc6", "libc-bin", "systemd", "systemd-sysv", "sudo",
              "base-files", "bash", "coreutils", "login", "passwd", "util-linux",
              "init", "polkitd", "pkexec", "ubuntu-desktop", "ubuntu-desktop-minimal",
@@ -79,53 +78,42 @@ def need_update(output):
 
 
 def do_install(argv):
-    flags = []
-    while argv and argv[0].startswith("--"):
-        flags.append(argv.pop(0))
-    if not set(flags) <= {"--reinstall", "--allow-downgrade"}:
+    if len(argv) < 3:
+        return 2
+    src, pkg, sha = argv[0], argv[1], argv[2]
+    flags = set(argv[3:])
+    if not PKG_RE.match(pkg) or not SHA_RE.match(sha) or \
+            not flags <= {"--reinstall", "--allow-downgrade"}:
         say("IREMADO-ERROR: bad-arguments")
         return 2
-    if not argv or len(argv) % 3 != 0 or len(argv) // 3 > MAX_FILES:
-        say("IREMADO-ERROR: bad-arguments")
+    src = os.path.realpath(src)
+    if not src.endswith(".deb") or not os.path.isfile(src) or \
+            os.path.getsize(src) > MAX_SIZE:
+        say("IREMADO-ERROR: bad-file")
         return 2
-    items = [argv[i:i + 3] for i in range(0, len(argv), 3)]
-    seen = set()
-    for src, pkg, sha in items:
-        if not PKG_RE.match(pkg) or not SHA_RE.match(sha) or pkg in seen:
-            say("IREMADO-ERROR: bad-arguments")
-            return 2
-        seen.add(pkg)
 
-    # 確認したファイルと同じものかを、root だけが書ける場所にコピーしてから調べる
+    # 確認したファイルと同じものかを、root だけが触れる場所にコピーしてから調べる
     workdir = tempfile.mkdtemp(prefix="iremado-", dir="/var/tmp")
     try:
         os.chmod(workdir, 0o755)
-        dests = []
-        for src, pkg, sha in items:
-            src = os.path.realpath(src)
-            if not src.endswith(".deb") or not os.path.isfile(src) or \
-                    os.path.getsize(src) > MAX_SIZE:
-                say("IREMADO-ERROR: bad-file")
-                return 2
-            dest = os.path.join(workdir, pkg + ".deb")
-            shutil.copyfile(src, dest)
-            os.chmod(dest, 0o644)
-            if sha256_of(dest) != sha:
-                say("IREMADO-ERROR: checksum-mismatch " + pkg)
-                return 3
-            r = subprocess.run(["/usr/bin/dpkg-deb", "-f", dest, "Package"],
-                               env=ENV, capture_output=True, text=True)
-            if r.returncode != 0 or r.stdout.strip() != pkg:
-                say("IREMADO-ERROR: package-mismatch " + pkg)
-                return 3
-            dests.append(dest)
+        dest = os.path.join(workdir, pkg + ".deb")
+        shutil.copyfile(src, dest)
+        os.chmod(dest, 0o644)
+        if sha256_of(dest) != sha:
+            say("IREMADO-ERROR: checksum-mismatch")
+            return 3
+        r = subprocess.run(["/usr/bin/dpkg-deb", "-f", dest, "Package"],
+                           env=ENV, capture_output=True, text=True)
+        if r.returncode != 0 or r.stdout.strip() != pkg:
+            say("IREMADO-ERROR: package-mismatch")
+            return 3
 
         args = APT_OPTS + ["install"]
         if "--reinstall" in flags:
             args.append("--reinstall")
         if "--allow-downgrade" in flags:
             args.append("--allow-downgrades")
-        args += dests
+        args.append(dest)
 
         say("IREMADO-STAGE: install")
         code, out = run_apt(args)
@@ -141,10 +129,6 @@ def do_install(argv):
 
 
 def do_remove(argv):
-    purge = False
-    if argv and argv[0] == "--purge":
-        purge = True
-        argv = argv[1:]
     if len(argv) != 1 or not PKG_RE.match(argv[0]):
         say("IREMADO-ERROR: bad-arguments")
         return 2
@@ -153,7 +137,7 @@ def do_remove(argv):
         say("IREMADO-ERROR: protected")
         return 4
     say("IREMADO-STAGE: remove")
-    code, _ = run_apt(APT_OPTS + ["purge" if purge else "remove", pkg])
+    code, _ = run_apt(APT_OPTS + ["remove", pkg])
     return 0 if code == 0 else 1
 
 
