@@ -1,7 +1,7 @@
 #!/bin/sh
 # いれ窓の DEB ファイルを作るスクリプト
 set -e
-VERSION=0.3.0
+VERSION=0.1.0
 PKG=iremado
 ROOT=build/${PKG}_${VERSION}_all
 rm -rf build
@@ -26,7 +26,7 @@ Priority: optional
 Architecture: all
 Maintainer: Kenji Iida <kenjiiida-commits@users.noreply.github.com>
 Installed-Size: $SIZE
-Depends: python3, python3-pyside6.qtcore, python3-pyside6.qtgui, python3-pyside6.qtwidgets, dpkg, apt, pkexec | policykit-1, xdg-utils, libglib2.0-bin, libnotify-bin
+Depends: python3, python3-pyside6.qtcore, python3-pyside6.qtgui, python3-pyside6.qtwidgets, dpkg, apt, pkexec | policykit-1, xdg-utils, libglib2.0-bin
 Homepage: https://github.com/kenjiiida-commits/IreMado
 Description: Easy DEB package installer for beginners
  IreMado is a simple graphical installer for .deb files.
@@ -37,15 +37,6 @@ Description: Easy DEB package installer for beginners
  It also checks the package for risky contents (such as removing other
  software or adding new software sources) before installing, and lets
  you update, reinstall or uninstall software that is already installed.
- .
- Other features: install several .deb files at once with one password,
- compare the SHA-256 checksum with the one on the download page, check
- GitHub for a newer release, and keep a history of what was installed.
- .
- For software distributed on GitHub, IreMado can download the newest
- release, verify its SHA-256 checksum automatically, and update several
- programs at once. It can also watch the Downloads folder and show a
- notification when a new .deb file arrives.
  .
  The user interface is in Japanese.
 CTRL
